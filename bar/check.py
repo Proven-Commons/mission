@@ -30,6 +30,7 @@ outside the standard library.
 """
 
 import argparse
+from dataclasses import dataclass
 import hashlib
 import json
 import os
@@ -241,9 +242,10 @@ def find_section(secs, title):
 
 def reviewed_files(bar):
     """Every file the approval covers, in a fixed order: the spec files,
-    comparator.json, the entry points, the test files, and the page."""
+    comparator.json, the pinned Lean toolchain/build manifests, the entry
+    points, the test files, and the page."""
     files = list(bar.get("spec", {}).get("files", []))
-    files.append("comparator.json")
+    files += ["comparator.json", "lean-toolchain", "lakefile.toml", "lake-manifest.json"]
     files += bar.get("project", {}).get("entry_points", [])
     files += bar.get("tests", {}).get("files", [])
     files.append(bar.get("project", {}).get("page", "README.md"))
@@ -276,6 +278,400 @@ def spec_hash(root, bar, read=None):
         summary = ", ".join(f"{t['file']}:{t['feature']}" for t in entries)
         covered.append("bar.toml: [[trusted]] = " + summary)
     return h.hexdigest(), covered
+
+
+@dataclass(frozen=True)
+class LeanToken:
+    kind: str
+    text: str
+    line: int
+    col: int
+
+
+_IDENT_CONT_RE = re.compile(r"[\w'!?₀-ₜᵢ-ᵪ]")
+_CHAR_LIT_RE = re.compile(r"'(\\(x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]+\}|.)|[^\\'\n])'")
+_RAW_STR_RE = re.compile(r'r(#*)"')
+_IMPLEMENTED_BY_RE = re.compile(r"[iI]mplemented_?[bB]y")
+_CMD_MODIFIERS = frozenset({"scoped", "local", "private", "protected", "noncomputable", "public", "meta"})
+_IMPORT_MODIFIERS = frozenset({"public", "meta", "private"})
+_NOTATION_CMDS = frozenset({"notation", "notation3", "infixl", "infixr", "infix", "prefix", "postfix"})
+_MACRO_SYNTAX_CMDS = frozenset({"macro", "syntax", "elab"})
+_METAPROGRAM_IDENTS = frozenset({
+    "macro_rules", "elab_rules", "declare_syntax_cat", "run_cmd", "run_elab", "run_meta",
+    "simproc", "dsimproc", "simproc_decl", "dsimproc_decl", "binder_predicate",
+})
+_NATIVE_EVAL_IDENTS = frozenset({"native_decide", "ofReduceBool", "ofReduceNat", "trustCompiler"})
+_MULTI_PUNCT = (":=", "=>", "@[", "@&", "<-", "->", "..", "::", "++")
+
+
+def tokenize_lean4(src: str) -> list[LeanToken]:
+    """Character-by-character Lean 4 lexer preserving exact line/col positions.
+
+    Handles line comments (`--`), nested block/doc comments (`/- ... -/`), raw
+    strings (`r#"..."#`), regular strings with escapes, interpolated strings
+    (`s!"...{expr}..."`, `m!"..."`, `f!"..."`) via an explicit `interp_stack`
+    so embedded Lean expressions inside `{...}` are tokenized as real code,
+    char literals without eating identifier primes (`h'`), and guillemet
+    identifiers (`«...»`).
+    """
+    tokens: list[LeanToken] = []
+    n = len(src)
+    i = 0
+    line = 1
+    col = 1
+    interp_stack: list[int] = []
+
+    def adv(k: int = 1) -> None:
+        nonlocal i, line, col
+        for _ in range(k):
+            if i < n:
+                if src[i] == "\n":
+                    line += 1
+                    col = 1
+                else:
+                    col += 1
+                i += 1
+
+    def scan_interp_segment(start_line: int, start_col: int) -> None:
+        buf: list[str] = []
+        while i < n:
+            ch_s = src[i]
+            if ch_s == "\\" and i + 1 < n:
+                buf.append(src[i : i + 2])
+                adv(2)
+                continue
+            if ch_s == "{":
+                tokens.append(LeanToken("STRING", "".join(buf), start_line, start_col))
+                tokens.append(LeanToken("PUNCT", "{", line, col))
+                adv(1)
+                interp_stack.append(0)
+                return
+            if ch_s == '"':
+                adv(1)
+                tokens.append(LeanToken("STRING", "".join(buf), start_line, start_col))
+                return
+            buf.append(ch_s)
+            adv(1)
+        tokens.append(LeanToken("STRING", "".join(buf), start_line, start_col))
+
+    while i < n:
+        ch = src[i]
+        if ch in " \t\r\n":
+            adv(1)
+            continue
+
+        if src.startswith("--", i):
+            while i < n and src[i] != "\n":
+                adv(1)
+            continue
+
+        if src.startswith("/-", i):
+            depth = 1
+            adv(2)
+            while i < n and depth > 0:
+                if src.startswith("/-", i):
+                    depth += 1
+                    adv(2)
+                elif src.startswith("-/", i):
+                    depth -= 1
+                    adv(2)
+                else:
+                    adv(1)
+            continue
+
+        prev = src[i - 1] if i > 0 else " "
+
+        # Interpolated strings: s!"...", m!"...", f!"..."
+        if ch in ("s", "m", "f") and not _IDENT_CONT_RE.match(prev) and src.startswith('!"', i + 1):
+            sl, sc = line, col
+            adv(3)
+            scan_interp_segment(sl, sc)
+            continue
+
+        # Closing brace of an interpolated string expression resumes the enclosing string.
+        if ch == "{" and interp_stack:
+            interp_stack[-1] += 1
+            tokens.append(LeanToken("PUNCT", "{", line, col))
+            adv(1)
+            continue
+        if ch == "}" and interp_stack:
+            if interp_stack[-1] > 0:
+                interp_stack[-1] -= 1
+                tokens.append(LeanToken("PUNCT", "}", line, col))
+                adv(1)
+            else:
+                interp_stack.pop()
+                tokens.append(LeanToken("PUNCT", "}", line, col))
+                adv(1)
+                scan_interp_segment(line, col)
+            continue
+
+        # Raw strings r"...", r#"..."#, ...
+        m_raw = _RAW_STR_RE.match(src, i)
+        if m_raw and not _IDENT_CONT_RE.match(prev):
+            sl, sc = line, col
+            closer = '"' + m_raw.group(1)
+            adv(m_raw.end() - i)
+            sb = i
+            while i < n and not src.startswith(closer, i):
+                adv(1)
+            body = src[sb:i]
+            if src.startswith(closer, i):
+                adv(len(closer))
+            tokens.append(LeanToken("STRING", body, sl, sc))
+            continue
+
+        # Plain string literal
+        if ch == '"':
+            sl, sc = line, col
+            adv(1)
+            buf = []
+            while i < n and src[i] != '"':
+                if src[i] == "\\" and i + 1 < n:
+                    buf.append(src[i : i + 2])
+                    adv(2)
+                else:
+                    buf.append(src[i])
+                    adv(1)
+            if i < n and src[i] == '"':
+                adv(1)
+            tokens.append(LeanToken("STRING", "".join(buf), sl, sc))
+            continue
+
+        # Char literal (only when not following an identifier character so `h'` stays an ident)
+        if ch == "'" and not _IDENT_CONT_RE.match(prev):
+            m_char = _CHAR_LIT_RE.match(src, i)
+            if m_char:
+                sl, sc = line, col
+                text = m_char.group(0)
+                adv(len(text))
+                tokens.append(LeanToken("CHAR", text, sl, sc))
+                continue
+
+        # French-quote guillemet identifier «...»
+        if ch == "\u00ab":
+            sl, sc = line, col
+            adv(1)
+            sb = i
+            while i < n and src[i] != "\u00bb":
+                adv(1)
+            ident_text = src[sb:i]
+            if i < n and src[i] == "\u00bb":
+                adv(1)
+            tokens.append(LeanToken("IDENT", ident_text, sl, sc))
+            continue
+
+        # Identifier
+        if ch.isalpha() or ch == "_":
+            sl, sc, sb = line, col, i
+            adv(1)
+            while i < n and _IDENT_CONT_RE.match(src[i]) and src[i] not in ("\u00ab", "\u00bb"):
+                adv(1)
+            tokens.append(LeanToken("IDENT", src[sb:i], sl, sc))
+            continue
+
+        # Number literal
+        if ch.isdigit():
+            sl, sc, sb = line, col, i
+            adv(1)
+            while i < n and (src[i].isalnum() or src[i] == "_"):
+                adv(1)
+            tokens.append(LeanToken("NUMBER", src[sb:i], sl, sc))
+            continue
+
+        # Multi-char punctuation
+        matched_mp = False
+        for mp in _MULTI_PUNCT:
+            if src.startswith(mp, i):
+                tokens.append(LeanToken("PUNCT", mp, line, col))
+                adv(len(mp))
+                matched_mp = True
+                break
+        if matched_mp:
+            continue
+
+        tokens.append(LeanToken("PUNCT", ch, line, col))
+        adv(1)
+
+    return tokens
+
+
+def scan_lean_source(src: str, *, allow_sorry: bool = False) -> tuple[list[tuple[int, str]], list[int]]:
+    """Scan a Lean 4 file's token stream for forbidden features and instance declarations."""
+    tokens = tokenize_lean4(src)
+    hits: list[tuple[int, str]] = []
+    instances: list[int] = []
+    seen_hits: set[tuple[int, str]] = set()
+    seen_inst: set[int] = set()
+
+    def record_hit(line_no: int, feature: str) -> None:
+        key = (line_no, feature)
+        if key not in seen_hits:
+            seen_hits.add(key)
+            hits.append(key)
+
+    def record_inst(line_no: int) -> None:
+        if line_no not in seen_inst:
+            seen_inst.add(line_no)
+            instances.append(line_no)
+
+    n = len(tokens)
+    depth = 0
+    at_cmd = True
+    i = 0
+
+    while i < n:
+        tok = tokens[i]
+        prev = tokens[i - 1] if i > 0 else None
+        if prev is not None and depth == 0 and tok.line > prev.line:
+            at_cmd = True
+
+        # 1. Context-independent identifier & multi-token checks (catch everywhere, incl. s!"{...}")
+        if tok.kind == "IDENT":
+            txt = tok.text
+            if txt == "sorry" and not allow_sorry:
+                record_hit(tok.line, "sorry")
+            elif txt == "admit":
+                record_hit(tok.line, "admit")
+            if _IMPLEMENTED_BY_RE.search(txt):
+                record_hit(tok.line, "implemented_by")
+            if txt in ("extern", "externAttr"):
+                record_hit(tok.line, "extern")
+            if "unsafe" in txt.lower():
+                record_hit(tok.line, "unsafe")
+            if txt in _NATIVE_EVAL_IDENTS:
+                record_hit(tok.line, "native evaluation")
+            if txt == "skipKernelTC":
+                record_hit(tok.line, "skipKernelTC")
+            if txt in _METAPROGRAM_IDENTS:
+                record_hit(tok.line, "metaprogram")
+            if (
+                txt == "native"
+                and i + 2 < n
+                and tokens[i + 1].kind == "PUNCT"
+                and tokens[i + 1].text == ":="
+                and tokens[i + 2].kind == "IDENT"
+                and tokens[i + 2].text == "true"
+            ):
+                record_hit(tok.line, "native evaluation")
+        elif tok.kind == "PUNCT" and tok.text == "+":
+            if i + 1 < n and tokens[i + 1].kind == "IDENT" and tokens[i + 1].text == "native":
+                record_hit(tok.line, "native evaluation")
+
+        # 2. Attribute-level `attribute [...]` instance check
+        if tok.kind == "IDENT" and tok.text == "attribute" and i + 1 < n and tokens[i + 1].kind == "PUNCT" and tokens[i + 1].text == "[":
+            j = i + 2
+            bdepth = 1
+            while j < n and bdepth > 0:
+                if tokens[j].kind == "PUNCT" and tokens[j].text == "[":
+                    bdepth += 1
+                elif tokens[j].kind == "PUNCT" and tokens[j].text == "]":
+                    bdepth -= 1
+                elif tokens[j].kind == "IDENT" and tokens[j].text == "instance":
+                    record_inst(tok.line)
+                j += 1
+
+        # 3. Command-position checks (tolerating modifiers, @[...] attributes, comments, semicolons, `in`)
+        if at_cmd and depth == 0:
+            # Skip @[...] attribute blocks before a command (also note @[instance])
+            if tok.kind == "PUNCT" and tok.text == "@[":
+                j = i + 1
+                bdepth = 1
+                while j < n and bdepth > 0:
+                    if tokens[j].kind == "PUNCT" and tokens[j].text == "[":
+                        bdepth += 1
+                    elif tokens[j].kind == "PUNCT" and tokens[j].text == "]":
+                        bdepth -= 1
+                    elif tokens[j].kind == "IDENT" and tokens[j].text == "instance":
+                        record_inst(tok.line)
+                    j += 1
+                # Stay at_cmd after the attribute block!
+                depth += 1
+                i += 1
+                continue
+
+            if tok.kind == "IDENT" and tok.text in _CMD_MODIFIERS:
+                # Stay at_cmd through modifiers (local, scoped, private, public, meta, noncomputable, protected)
+                i += 1
+                continue
+
+            if tok.kind == "IDENT" and tok.text == "axiom":
+                record_hit(tok.line, "axiom")
+                at_cmd = False
+            elif tok.kind == "IDENT" and tok.text == "instance":
+                record_inst(tok.line)
+                at_cmd = False
+            elif tok.kind == "IDENT" and tok.text == "import":
+                # Check all imported module roots on this import statement (single-line or comment-interleaved).
+                import_line = tok.line
+                j = i + 1
+                while j < n:
+                    if tokens[j].kind == "PUNCT" and tokens[j].text == ";":
+                        break
+                    # Stop at next line unless we haven't seen any module yet (e.g. `import\n Lean`) or continuing after `.`
+                    if j > i + 1 and tokens[j].line > tokens[j - 1].line and tokens[j - 1].text != ".":
+                        break
+                    if tokens[j].kind == "IDENT":
+                        root_mod = tokens[j].text
+                        if root_mod in ("Lean", "Lake"):
+                            record_hit(import_line, "import Lean")
+                        # Skip dotted tail `.Sub.Mod`
+                        while j + 2 < n and tokens[j + 1].kind == "PUNCT" and tokens[j + 1].text == "." and tokens[j + 2].kind == "IDENT":
+                            j += 2
+                    j += 1
+                at_cmd = False
+            elif tok.kind == "IDENT" and tok.text in _NOTATION_CMDS:
+                nxt = tokens[i + 1] if i + 1 < n else None
+                nxt2 = tokens[i + 2] if i + 2 < n else None
+                if nxt is not None and (
+                    nxt.kind == "STRING"
+                    or (nxt.kind == "PUNCT" and nxt.text in (":", "(", "["))
+                    or (
+                        nxt.kind == "IDENT"
+                        and nxt2 is not None
+                        and (nxt2.kind == "STRING" or (nxt2.kind == "PUNCT" and nxt2.text in (":", "=>")))
+                    )
+                ):
+                    record_hit(tok.line, "notation or macro")
+                at_cmd = False
+            elif tok.kind == "IDENT" and tok.text in _MACRO_SYNTAX_CMDS:
+                nxt = tokens[i + 1] if i + 1 < n else None
+                nxt2 = tokens[i + 2] if i + 2 < n else None
+                if nxt is not None and (
+                    nxt.kind == "STRING"
+                    or (nxt.kind == "PUNCT" and nxt.text in (":", "(", "["))
+                    or (
+                        nxt.kind == "IDENT"
+                        and (
+                            nxt2 is None
+                            or nxt2.kind in ("STRING", "IDENT")
+                            or (nxt2.kind == "PUNCT" and nxt2.text in (":", "=>", "(", "["))
+                        )
+                    )
+                ):
+                    record_hit(tok.line, "notation or macro")
+                at_cmd = False
+            else:
+                at_cmd = False
+
+        # Track delimiter nesting and command separators (`;`, `in`)
+        if tok.kind == "PUNCT":
+            if tok.text in ("(", "[", "{", "@["):
+                depth += 1
+            elif tok.text in (")", "]", "}"):
+                if depth > 0:
+                    depth -= 1
+                # Closing `@[...]` keeps command position active for the following declaration
+                if depth == 0 and tok.text == "]":
+                    at_cmd = True
+            elif tok.text == ";" and depth == 0:
+                at_cmd = True
+        elif tok.kind == "IDENT" and tok.text == "in" and depth == 0:
+            at_cmd = True
+
+        i += 1
+
+    return hits, instances
 
 
 def strip_lean(src):
@@ -777,17 +1173,15 @@ def check_source(root, bar, cmp_cfg, rep):
     hits, allowed, instances, count = [], [], [], 0
     for rel in lean_files(root):
         count += 1
-        text = strip_lean(read_text(root / rel))
-        for name, rx in FORBIDDEN:
-            if name == "sorry" and rel == challenge:
-                continue
-            for m in rx.finditer(text):
-                line = text.count("\n", 0, m.start()) + 1
-                where = f"{rel.as_posix()}:{line} {name}"
-                (allowed if (rel.as_posix(), name) in trusted else hits).append(where)
+        file_hits, file_instances = scan_lean_source(
+            read_text(root / rel),
+            allow_sorry=(rel == challenge),
+        )
+        for line, name in file_hits:
+            where = f"{rel.as_posix()}:{line} {name}"
+            (allowed if (rel.as_posix(), name) in trusted else hits).append(where)
         if rel != challenge:
-            instances += [f"{rel.as_posix()}:{text.count(chr(10), 0, m.start()) + 1}"
-                          for m in INSTANCE.finditer(text)]
+            instances += [f"{rel.as_posix()}:{line}" for line in file_instances]
     if count == 0:
         rep.add(4, "FAIL", "no Lean files found")
         return
